@@ -3,6 +3,7 @@ package com.example.homelab.allocation.application;
 import com.example.homelab.allocation.domain.InventoryAllocation;
 import com.example.homelab.allocation.repository.AllocationRepository;
 import com.example.homelab.inventory.domain.Inventory;
+import com.example.homelab.inventory.exception.OutOfStockException;
 import com.example.homelab.inventory.repository.InventoryRepository;
 import com.example.homelab.order.domain.OutboundOrder;
 import com.example.homelab.order.repository.OutboundOrderRepository;
@@ -26,15 +27,25 @@ public class AllocationService {
 
     @Transactional
     public Long allocate(AllocateCommand command) {
-        Product product = productRepository.findById(command.productId()).orElseThrow();
-        Warehouse warehouse = warehouseRepository.findById(command.warehouseId()).orElseThrow();
 
-        /*
-         * V0 Naive
-         *
-         * 그냥 SELECT
-         * Lock 없음
-         */
+        int updatedRows = inventoryRepository.reserveAtomically(
+                        command.productId(),
+                        command.warehouseId(),
+                        command.quantity()
+                );
+
+        if (updatedRows == 0) {
+            throw new OutOfStockException();
+        }
+
+        Product product = productRepository
+                .findById(command.productId())
+                .orElseThrow();
+
+        Warehouse warehouse = warehouseRepository
+                .findById(command.warehouseId())
+                .orElseThrow();
+
         Inventory inventory = inventoryRepository
                 .findByProductIdAndWarehouseId(
                         command.productId(),
@@ -51,13 +62,6 @@ public class AllocationService {
         );
 
         outboundOrderRepository.save(order);
-
-        /*
-         * 핵심 Domain Logic
-         *
-         * 하지만 동시성 제어는 없다.
-         */
-        inventory.reserve(command.quantity());
 
         InventoryAllocation allocation = InventoryAllocation.reserve(
                 order,
