@@ -5,11 +5,15 @@ http.setResponseCallback(
     http.expectedStatuses(200, 409)
 );
 
-const successCount = new Counter('allocation_success');
-const optimisticConflictCount =
-    new Counter('optimistic_lock_conflict');
+const successCount =
+    new Counter('allocation_success');
+
+const retryExhaustedCount =
+    new Counter('optimistic_retry_exhausted');
+
 const outOfStockCount =
     new Counter('out_of_stock');
+
 const unexpectedErrorCount =
     new Counter('unexpected_error');
 
@@ -48,8 +52,8 @@ export default function () {
         try {
             const body = response.json();
 
-            if (body.code === 'OPTIMISTIC_LOCK_CONFLICT') {
-                optimisticConflictCount.add(1);
+            if (body.code === 'OPTIMISTIC_RETRY_EXHAUSTED') {
+                retryExhaustedCount.add(1);
                 return;
             }
 
@@ -58,7 +62,7 @@ export default function () {
                 return;
             }
         } catch (e) {
-            // 아래 unexpected 처리
+            // unexpected
         }
     }
 

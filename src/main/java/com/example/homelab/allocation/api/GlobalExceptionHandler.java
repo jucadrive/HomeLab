@@ -1,6 +1,7 @@
 package com.example.homelab.allocation.api;
 
 import com.example.homelab.allocation.api.dto.ErrorResponse;
+import com.example.homelab.allocation.exception.OptimisticRetryExhaustedException;
 import com.example.homelab.inventory.exception.OutOfStockException;
 import org.springframework.dao.OptimisticLockingFailureException;
 import org.springframework.http.HttpStatus;
@@ -27,6 +28,18 @@ public class GlobalExceptionHandler {
                 .status(HttpStatus.CONFLICT)
                 .body(new ErrorResponse(
                         "OUT_OF_STOCK",
+                        e.getMessage()
+                ));
+    }
+
+    @ExceptionHandler(OptimisticRetryExhaustedException.class)
+    public ResponseEntity<ErrorResponse> handleRetryExhausted(
+            OptimisticRetryExhaustedException e
+    ) {
+        return ResponseEntity
+                .status(HttpStatus.CONFLICT)
+                .body(new ErrorResponse(
+                        "OPTIMISTIC_RETRY_EXHAUSTED",
                         e.getMessage()
                 ));
     }
