@@ -36,7 +36,7 @@ public class AllocationService {
          * Lock 없음
          */
         Inventory inventory = inventoryRepository
-                .findByProductIdAndWarehouseId(
+                .findByProductIdAndWarehouseIdForUpdate(
                         command.productId(),
                         command.warehouseId()
                 )
