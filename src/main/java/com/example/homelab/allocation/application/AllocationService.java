@@ -38,20 +38,16 @@ public class AllocationService {
             throw new OutOfStockException();
         }
 
-        Product product = productRepository
-                .findById(command.productId())
-                .orElseThrow();
-
-        Warehouse warehouse = warehouseRepository
-                .findById(command.warehouseId())
-                .orElseThrow();
-
-        Inventory inventory = inventoryRepository
+        Long inventoryId = inventoryRepository
                 .findByProductIdAndWarehouseId(
                         command.productId(),
                         command.warehouseId()
                 )
                 .orElseThrow();
+
+        Product product = productRepository.getReferenceById(command.productId());
+        Warehouse warehouse = warehouseRepository.getReferenceById(command.warehouseId());
+        Inventory inventory = inventoryRepository.getReferenceById(inventoryId);
 
         OutboundOrder order = OutboundOrder.create(
                 command.orderNo(),
@@ -61,6 +57,8 @@ public class AllocationService {
                 command.quantity()
         );
 
+        // INSERT 전에 상태를 변경해서 dirty-checking UPDATE를 막는다.
+        order.allocate();
         outboundOrderRepository.save(order);
 
         InventoryAllocation allocation = InventoryAllocation.reserve(
@@ -70,8 +68,6 @@ public class AllocationService {
         );
 
         allocationRepository.save(allocation);
-
-        order.allocate();
 
         return order.getId();
     }

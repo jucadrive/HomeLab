@@ -1,0 +1,1137 @@
+# WMS-lite Inventory Allocation Performance Lab
+
+## 1. 프로젝트 목적
+
+이 프로젝트의 목적은 **재고 할당(Inventory Allocation)에서 발생하는 동시성 문제를 직접 재현하고, 여러 동시성 제어 전략과 DB 최적화 기법을 동일한 부하 조건에서 비교하여 최종 설계를 선택하는 것**이다.
+
+단순히 기능을 구현하는 것이 아니라 아래 흐름을 직접 검증하는 것이 핵심이다.
+
+1. Naive 구현으로 동시성 오류 재현
+2. Optimistic / Pessimistic / Atomic 방식 비교
+3. 정합성과 성능을 동시에 평가
+4. 선택된 방식 위에서 DB 최적화
+5. Redis / Kafka / Resilience까지 확장
+6. 실험 전후 수치를 남겨 포트폴리오로 활용
+
+핵심 질문은 다음과 같다.
+
+- 동시 요청에서 재고 초과 할당을 어떻게 막을 것인가?
+- 정합성을 보장하면서 처리량과 latency를 얼마나 개선할 수 있는가?
+- 애플리케이션 수준 락, DB 락, Atomic SQL 중 어떤 방식이 HOT SKU 경쟁 상황에 가장 적합한가?
+- 이후 Redis / Kafka 등을 적용하면 DB 병목을 얼마나 줄일 수 있는가?
+
+---
+
+## 2. 기본 아키텍처
+
+아키텍처는 **Pragmatic DDD + Modular Monolith**로 유지한다.
+
+```text
+com.example.wms
+├── product
+├── warehouse
+├── inventory
+├── order
+└── allocation
+```
+
+핵심 도메인:
+
+- Product
+- Warehouse
+- Inventory
+- OutboundOrder
+- InventoryAllocation
+
+V0/V1 범위:
+
+- 주문당 상품 1개
+- 단일 warehouse
+- location / picking / shipping / lot / expiry 제외
+- Inventory는 `onHandQuantity`, `reservedQuantity` 보유
+
+중요 제약조건:
+
+```sql
+CONSTRAINT uk_inventory_product_warehouse UNIQUE(product_id, warehouse_id),
+CHECK(on_hand_quantity >= 0),
+CHECK(reserved_quantity >= 0),
+CHECK(reserved_quantity <= on_hand_quantity)
+```
+
+핵심 비즈니스 불변식:
+
+```text
+reserved_quantity == SUM(active RESERVED allocation quantities)
+SUM(active RESERVED allocation quantities) <= on_hand_quantity
+```
+
+---
+
+## 3. 공통 부하 테스트 조건
+
+V1 주요 비교는 아래 조건을 동일하게 사용했다.
+
+```text
+100 VUs
+1000 shared iterations
+HOT SKU 1개
+initial on_hand_quantity = 100
+initial reserved_quantity = 0
+quantity = 1
+매 요청마다 unique orderNo / requestId
+```
+
+각 반복 테스트 전 DB reset 수행:
+
+```sql
+DELETE FROM inventory_allocation;
+DELETE FROM outbound_order;
+
+UPDATE inventory
+SET reserved_quantity = 0
+WHERE product_id = (
+    SELECT id
+    FROM product
+    WHERE sku = 'SKU-HOT-001'
+);
+```
+
+각 전략별로 Spring Boot 프로세스는 한 번 실행한 상태에서 5회 연속 테스트했고, 매 테스트 사이 DB는 초기화했다.
+
+첫 번째 run은 JVM/JIT/Hibernate/connection pool/DB cache warm-up 영향이 크게 나타났기 때문에, 최종 비교에서는 다음 두 기준을 함께 사용했다.
+
+- 5회 중앙값
+- warm run 2~5 평균
+
+---
+
+# 4. V0 - Naive Read-Modify-Write
+
+## 구현 방식
+
+```text
+SELECT Inventory
+→ Java에서 available 계산
+→ inventory.reserve(quantity)
+→ JPA dirty checking UPDATE
+```
+
+동시성 제어 없음.
+
+## 결과
+
+```text
+총 요청: 1000
+HTTP 200: 840
+Fail: 160
+Inventory reserved_quantity: 100
+InventoryAllocation COUNT: 840
+InventoryAllocation SUM(quantity): 840
+```
+
+정상 기대값:
+
+```text
+Success = 100
+OutOfStock = 900
+Allocation SUM = 100
+reserved = 100
+```
+
+실제 결과:
+
+```text
+840건 business success
+physical stock = 100
+Over-allocation = 740
+```
+
+핵심 원인:
+
+**Lost Update**
+
+여러 transaction이 같은 `reserved_quantity = N`을 읽고 동시에 `N + 1`로 갱신하면서 서로의 UPDATE를 덮어썼다.
+
+중요한 표현:
+
+> “740 allocations were lost”가 아니라, Inventory의 reserved update가 Lost Update로 덮어써졌고, 그 결과 실제 재고 100개임에도 840건의 Allocation이 성공하여 740건의 Over-allocation이 발생했다.
+
+V0는 성능 수치가 좋아 보이지만 비즈니스적으로 틀린 구현이다.
+
+---
+
+# 5. V1 - Optimistic Lock
+
+## 5.1 Optimistic Lock - No Retry
+
+### 구현
+
+Inventory에 version 추가.
+
+```java
+@Version
+@Column(nullable = false)
+private Long version;
+```
+
+Flyway:
+
+```sql
+ALTER TABLE inventory
+ADD COLUMN version BIGINT NOT NULL DEFAULT 0;
+```
+
+Hibernate versioned update 개념:
+
+```sql
+UPDATE inventory
+SET reserved_quantity = 21,
+    version = 8
+WHERE id = 1
+  AND version = 7;
+```
+
+stale transaction은 affected rows = 0이 되어 optimistic lock exception 발생.
+
+### 1회 테스트 결과
+
+```text
+Success = 100
+Optimistic conflict = 774
+OutOfStock = 126
+Over-allocation = 0
+reserved = 100
+Allocation SUM = 100
+```
+
+성능:
+
+```text
+RPS ≈ 711
+Avg ≈ 138ms
+p95 ≈ 849ms
+```
+
+결론:
+
+- Lost Update 방지 성공
+- 정합성 확보
+- HOT row에서 conflict가 매우 많음
+- business failure 대부분이 실제 OOS가 아니라 concurrency conflict
+
+---
+
+## 5.2 Optimistic Lock + Retry
+
+### 구현 개념
+
+Retry orchestration과 transaction attempt를 별도 bean으로 분리.
+
+```text
+AllocationRetryService       ← retry orchestration, NO @Transactional
+        ↓
+AllocationService.allocate() ← one attempt, @Transactional
+        ↓
+DB read → reserve → commit
+```
+
+retry는 반드시 새로운 transaction + fresh persistence context + fresh DB read에서 수행한다.
+
+3 attempts 사용.
+
+```java
+for (int attempt = 1; attempt <= MAX_ATTEMPTS; attempt++) {
+    try {
+        return allocationService.allocate(command);
+    } catch (OptimisticLockingFailureException e) {
+        if (attempt == MAX_ATTEMPTS) {
+            throw new OptimisticRetryExhaustedException(...);
+        }
+    }
+}
+```
+
+### 5회 반복 결과
+
+| Run | Success | Retry Exhausted | OOS | RPS | Avg | Median | p90 | p95 |
+|---|---:|---:|---:|---:|---:|---:|---:|---:|
+| 1 | 100 | 202 | 698 | 707.82 | 138.82ms | 32.38ms | 417.91ms | 902.51ms |
+| 2 | 100 | 223 | 677 | 2060.68 | 44.15ms | 25.34ms | 100.46ms | 122.37ms |
+| 3 | 100 | 226 | 674 | 2243.19 | 42.56ms | 26.39ms | 93.73ms | 112.76ms |
+| 4 | 100 | 214 | 686 | 2237.88 | 41.54ms | 25.42ms | 90.12ms | 110.44ms |
+| 5 | 100 | 215 | 685 | 2256.65 | 42.24ms | 22.20ms | 93.48ms | 113.33ms |
+
+5회 중앙값:
+
+```text
+RPS = 2237.88 req/s
+Avg = 42.56ms
+Median = 25.42ms
+p90 = 93.73ms
+p95 = 113.33ms
+```
+
+Warm run 2~5 평균:
+
+```text
+RPS ≈ 2199.60 req/s
+Avg ≈ 42.62ms
+p95 ≈ 114.73ms
+```
+
+Warm business outcome 평균:
+
+```text
+Success = 100
+Retry Exhausted ≈ 219.5
+OutOfStock ≈ 680.5
+```
+
+특징:
+
+- 정합성 유지
+- Over-allocation 0
+- warm 상태 성능 매우 안정적
+- 세 전략 중 p95 가장 우수
+- 다만 약 20%대 요청이 최종 business state가 아니라 retry exhausted로 종료
+
+---
+
+# 6. V1 - Pessimistic Lock
+
+## 구현
+
+```java
+@Lock(LockModeType.PESSIMISTIC_WRITE)
+@Query("""
+    select i
+    from Inventory i
+    where i.product.id = :productId
+      and i.warehouse.id = :warehouseId
+""")
+Optional<Inventory> findByProductIdAndWarehouseIdForUpdate(...);
+```
+
+개념적으로 PostgreSQL의 `SELECT ... FOR UPDATE`.
+
+row write lock을 transaction commit/rollback까지 유지.
+
+## 5회 반복 결과
+
+| Run | Success | OOS | RPS | Avg | Median | p90 | p95 |
+|---|---:|---:|---:|---:|---:|---:|---:|
+| 1 | 100 | 900 | 612.48 | 159.35ms | 81.83ms | 454.15ms | 691.32ms |
+| 2 | 100 | 900 | 1166.09 | 81.69ms | 65.42ms | 161.30ms | 200.80ms |
+| 3 | 100 | 900 | 1312.86 | 72.03ms | 64.27ms | 123.46ms | 147.30ms |
+| 4 | 100 | 900 | 1332.60 | 70.86ms | 63.54ms | 121.27ms | 143.40ms |
+| 5 | 100 | 900 | 889.15 | 107.98ms | 66.44ms | 247.22ms | 347.18ms |
+
+5회 중앙값:
+
+```text
+RPS = 1166.09 req/s
+Avg = 81.69ms
+Median = 65.42ms
+p90 = 161.30ms
+p95 = 200.80ms
+```
+
+Warm run 2~5 평균:
+
+```text
+RPS ≈ 1175.17 req/s
+Avg ≈ 83.14ms
+p95 ≈ 209.67ms
+```
+
+Warm run 2~5 중앙값:
+
+```text
+RPS ≈ 1239.47 req/s
+Avg ≈ 76.86ms
+p95 ≈ 174.05ms
+```
+
+특징:
+
+- 항상 정확히 100 success + 900 OOS
+- concurrency terminal failure 없음
+- business outcome이 가장 단순함
+- HOT row에서 transaction이 줄을 서므로 throughput 낮음
+- DB connection을 점유한 채 waiting 가능
+- tail latency 및 run 간 변동성 큼
+
+---
+
+# 7. V1 - Atomic Conditional Update
+
+## 구현
+
+```java
+@Modifying
+@Query("""
+    update Inventory i
+       set i.reservedQuantity = i.reservedQuantity + :quantity
+     where i.product.id = :productId
+       and i.warehouse.id = :warehouseId
+       and i.reservedQuantity + :quantity <= i.onHandQuantity
+""")
+int reserveAtomically(...);
+```
+
+핵심:
+
+```text
+affected rows = 1 → reservation success
+affected rows = 0 → OutOfStock
+```
+
+검증과 변경을 하나의 SQL statement에 결합해 Read-Modify-Write race를 제거.
+
+주의:
+
+Atomic UPDATE도 DB 내부 row-level concurrency control/lock을 사용한다. “락이 없다”가 아니다.
+
+## Early Update vs Late Update 실험
+
+Atomic UPDATE를 transaction 후반으로 옮겨 lock 보유 시간을 줄이는 실험을 했지만 오히려 성능이 악화됐다.
+
+이유:
+
+```text
+1000 요청 중 900개가 실패(OOS)
+```
+
+Late Update에서는 실패할 900건도 Product/Warehouse/Inventory 조회, 객체 생성, persist/flush 준비 등을 수행한 후 마지막에 실패하므로 불필요한 작업과 rollback 비용이 증가했다.
+
+따라서 **Early Atomic Update**를 최종 유지.
+
+## 5회 반복 결과
+
+| Run | Success | OOS | RPS | Avg | Median | p90 | p95 |
+|---|---:|---:|---:|---:|---:|---:|---:|
+| 1 | 100 | 900 | 701.56 | 140.76ms | 20.31ms | 615.11ms | 913.73ms |
+| 2 | 100 | 900 | 1863.21 | 51.77ms | 7.66ms | 226.90ms | 326.25ms |
+| 3 | 100 | 900 | 2798.63 | 33.04ms | 6.36ms | 138.02ms | 207.66ms |
+| 4 | 100 | 900 | 2420.09 | 38.84ms | 6.51ms | 162.60ms | 225.47ms |
+| 5 | 100 | 900 | 3157.81 | 29.21ms | 6.72ms | 123.04ms | 169.13ms |
+
+5회 중앙값:
+
+```text
+RPS = 2420.09 req/s
+Avg = 38.84ms
+Median ≈ 6.72ms
+p90 = 162.60ms
+p95 = 225.47ms
+```
+
+Warm run 2~5 평균:
+
+```text
+RPS ≈ 2559.93 req/s
+Avg ≈ 38.22ms
+Median ≈ 6.81ms
+p90 ≈ 162.64ms
+p95 ≈ 232.13ms
+```
+
+특징:
+
+- 항상 정확히 100 success + 900 OOS
+- concurrency terminal failure 없음
+- Over-allocation 0
+- warm throughput 가장 높음
+- median latency 압도적으로 낮음
+- 일부 실제 경쟁 요청에서 tail latency 존재
+
+---
+
+# 8. V1 최종 비교
+
+| 전략 | 정합성 | Business outcome | 5회 Median RPS | Warm RPS 평균 | 5회 Median Avg | Warm Avg | 5회 Median p95 | Warm p95 평균 |
+|---|---|---|---:|---:|---:|---:|---:|---:|
+| Optimistic + Retry | O | 100 Success / ~220 Retry Exhausted / ~680 OOS | 2237.88 | 2199.60 | 42.56ms | 42.62ms | **113.33ms** | **114.73ms** |
+| Pessimistic | O | 100 Success / 900 OOS | 1166.09 | 1175.17 | 81.69ms | 83.14ms | 200.80ms | 209.67ms |
+| **Atomic Update** | **O** | **100 Success / 900 OOS** | **2420.09** | **2559.93** | **38.84ms** | **38.22ms** | 225.47ms | 232.13ms |
+
+## 최종 순위
+
+```text
+1위: Atomic Update
+2위: Optimistic + Retry
+3위: Pessimistic Lock
+```
+
+## Atomic 선택 이유
+
+재고 할당 도메인에서 우선순위:
+
+1. Over-allocation 방지
+2. 실제 business state를 정확하게 반환
+3. 높은 처리량
+4. 낮은 latency
+5. 구현 복잡도
+
+Atomic은:
+
+```text
+100 Success
+900 OutOfStock
+0 concurrency failure
+0 Over-allocation
+```
+
+을 유지하면서 warm 평균 약 **2,560 req/s**로 가장 높은 throughput을 기록했다.
+
+Optimistic + Retry는 p95가 가장 좋고 warm 성능도 안정적이지만, 약 20% 이상의 요청이 `OptimisticRetryExhausted`로 끝난다.
+
+Pessimistic Lock은 결과는 단순하지만 HOT row serialization 비용이 가장 크다.
+
+## 포트폴리오용 결론 문구
+
+> 초기 구현에서는 재고를 조회한 후 애플리케이션에서 수량을 계산하고 갱신하는 Read-Modify-Write 구조를 사용했으며, 100개의 재고에 1,000건의 동시 요청을 발생시킨 결과 840건이 성공하여 740건의 초과 할당이 발생했다.
+>
+> 이를 해결하기 위해 Optimistic Lock, Pessimistic Lock, Atomic Conditional Update 세 전략을 구현하여 각각 동일한 100 VU / 1,000 요청 환경에서 DB를 초기화하며 5회 반복 측정했다.
+>
+> Optimistic Lock + Retry는 warm 상태에서 약 2,200 req/s와 약 115ms의 p95로 우수한 성능을 보였지만 약 20% 이상의 요청에서 retry exhaustion이 발생했다. Pessimistic Lock은 정확히 100건의 성공과 900건의 OutOfStock을 보장했지만 약 1,175 req/s로 가장 낮은 처리량을 기록했다.
+>
+> Atomic Conditional Update는 정확히 100건의 성공과 900건의 OutOfStock을 유지하면서 warm 상태 평균 약 2,560 req/s로 가장 높은 처리량을 보였으며, 별도의 concurrency failure 없이 재고 정합성을 유지했다. 이에 따라 재고 할당 로직의 최종 동시성 제어 방식으로 Atomic Conditional Update를 선택했다.
+>
+> 다만 Atomic Update는 median latency가 약 7ms로 매우 낮은 반면 p95는 약 232ms로 일부 HOT-row 경쟁 요청에서 tail latency가 발생하는 특성을 확인했으며, 이후 단계에서는 DB 및 트랜잭션 최적화를 통해 이를 개선한다.
+
+---
+
+# 9. Git / 브랜치 전략
+
+현재 main은 V0 Naive baseline을 그대로 보존한다.
+
+```text
+main (V0 naive baseline)
+│
+├─ experiment/v1-optimistic
+├─ experiment/v1-pessimistic
+└─ experiment/v1-atomic
+       │
+       └─ experiment/v2-db-optimized
+```
+
+현재 상태:
+
+- `v0-naive` tag 존재
+- `v1-optimistic-no-retry` tag 존재
+- `v1-optimistic-retry` tag 존재
+- `v1-pessimistic` tag 존재
+- `v1-atomic` tag 존재
+- `experiment/v2-db-optimized` 생성 및 checkout 완료
+
+main은 V0 재현용 baseline으로 유지한다.
+
+V2 이후는 `experiment/v1-atomic`에서 분기한 계보로 이어간다.
+
+---
+
+# 10. V2 - DB Optimization
+
+## 목적
+
+**V1에서 선택한 Atomic Update 방식은 유지하고, DB 접근 비용 / SQL 수 / transaction 범위 / connection 사용량을 최적화한다.**
+
+동시성 알고리즘 자체를 바꾸지 않는다.
+
+## 핵심 실험 항목
+
+### 10.1 현재 SQL 관측
+
+먼저 Allocation 요청 1건당 실제 SQL 개수와 순서를 확인한다.
+
+일시적으로:
+
+```yaml
+logging:
+  level:
+    org.hibernate.SQL: DEBUG
+```
+
+확인 대상 예시:
+
+```text
+SELECT product
+SELECT warehouse
+SELECT inventory
+UPDATE inventory atomic
+INSERT outbound_order
+INSERT inventory_allocation
+```
+
+목표:
+
+- 요청 1건당 DB round trip 수 파악
+- 불필요한 SELECT 여부 확인
+- flush 순서 확인
+- Atomic UPDATE 위치 확인
+
+부하테스트 시 SQL DEBUG 로그는 OFF.
+
+### 10.2 EXPLAIN ANALYZE
+
+Inventory 조회:
+
+```sql
+EXPLAIN ANALYZE
+SELECT *
+FROM inventory
+WHERE product_id = 4
+  AND warehouse_id = 1;
+```
+
+Atomic update:
+
+```sql
+EXPLAIN ANALYZE
+UPDATE inventory
+SET reserved_quantity = reserved_quantity + 1
+WHERE product_id = 4
+  AND warehouse_id = 1
+  AND reserved_quantity + 1 <= on_hand_quantity;
+```
+
+확인:
+
+- Seq Scan / Index Scan
+- actual time
+- rows
+- loops
+- index condition
+
+이미 존재하는 `UNIQUE(product_id, warehouse_id)`가 실제로 index로 활용되는지 확인.
+
+### 10.3 불필요한 SELECT 제거
+
+검토 항목:
+
+- Product 전체 entity 조회가 정말 필요한가?
+- Warehouse 전체 entity 조회가 필요한가?
+- Inventory entity를 stock 판단용으로 다시 읽고 있지 않은가?
+- `getReferenceById()`로 association만 연결할 수 있는가?
+- inventory ID lightweight query가 더 나은가?
+
+주의:
+
+재고 수량 판단은 반드시 Atomic UPDATE의 affected row count가 기준.
+
+### 10.4 JPQL vs Native SQL 비교
+
+현재 JPQL bulk update와 native SQL을 동일 조건에서 비교.
+
+예:
+
+```sql
+UPDATE inventory
+SET reserved_quantity = reserved_quantity + :quantity
+WHERE product_id = :productId
+  AND warehouse_id = :warehouseId
+  AND reserved_quantity + :quantity <= on_hand_quantity;
+```
+
+측정:
+
+- RPS
+- avg
+- median
+- p95
+- DB CPU
+- query count
+
+### 10.5 Transaction 범위 축소
+
+확인:
+
+- Atomic update 이후 불필요하게 긴 작업이 있는가?
+- 외부 I/O가 transaction 안에 들어가 있지 않은가?
+- commit까지 lock을 오래 유지하는 구간은 어디인가?
+
+단, Early Atomic이 Late Atomic보다 좋았던 이유를 기억해야 한다.
+
+실패 요청 90%를 조기에 종료하는 fast-fail 특성을 유지한다.
+
+### 10.6 HikariCP Connection Pool
+
+검토:
+
+- maximumPoolSize
+- minimumIdle
+- connectionTimeout
+
+테스트 예:
+
+```text
+pool = 10
+pool = 20
+pool = 30
+```
+
+주의:
+
+connection pool을 늘린다고 무조건 성능이 좋아지는 것은 아니다.
+HOT row lock에서는 오히려 waiting transaction을 더 늘릴 수 있다.
+
+### 10.7 V2 종료 조건
+
+V1 Atomic baseline 대비:
+
+- 정합성 동일
+- success = 100
+- OOS = 900
+- over-allocation = 0
+- RPS 개선 또는 DB round trip 감소
+- p95 개선 여부 확인
+
+가능하면 동일 조건 5회 반복.
+
+최종 tag 예:
+
+```text
+v2-db-optimized
+```
+
+---
+
+# 11. V3 - Redis
+
+## 목적
+
+DB HOT row 경쟁을 줄이고, read/write 부하 일부를 Redis로 분산하는 실험.
+
+Atomic DB 방식은 baseline/fallback으로 유지한다.
+
+## 후보 실험
+
+### 11.1 Redis 재고 카운터
+
+```text
+Redis DECR / Lua Script
+```
+
+재고 차감/예약을 Redis에서 먼저 수행하고 DB 반영.
+
+Lua script 예시 개념:
+
+```text
+if stock >= quantity
+    stock = stock - quantity
+    return success
+else
+    return out_of_stock
+end
+```
+
+Redis 단일 명령/Lua script로 atomicity 확보.
+
+### 11.2 Cache Aside
+
+- product / warehouse 정적성 높은 정보 cache
+- Inventory read cache 여부 검토
+
+주의:
+
+재고는 strong consistency가 중요하므로 단순 cache-aside만으로 authoritative stock을 관리하지 않는다.
+
+### 11.3 Redis 적용 시 반드시 볼 문제
+
+- Redis 장애 시 fallback
+- DB와 Redis mismatch
+- process crash 후 복구
+- double reservation
+- 재처리
+- TTL 사용 여부
+- Redis persistence 정책
+
+### 11.4 측정
+
+V2와 동일 workload + 더 높은 VU도 추가.
+
+예:
+
+```text
+100 VUs / 1000 requests
+300 VUs / 3000 requests
+500 VUs / 5000 requests
+```
+
+측정:
+
+- RPS
+- p95
+- DB CPU
+- Redis ops/sec
+- DB query count
+
+최종 tag:
+
+```text
+v3-redis
+```
+
+---
+
+# 12. V4 - Kafka / Event-Driven Processing
+
+## 목적
+
+재고 할당 이후의 후속 처리를 비동기화하여 request transaction을 짧게 만들고 확장성을 높인다.
+
+Atomic stock reservation 자체를 무조건 Kafka로 넘기는 것이 목적이 아니다.
+
+## 추천 구조
+
+```text
+Client
+  ↓
+Allocation API
+  ↓
+Atomic Inventory Reservation
+  ↓
+DB commit
+  ↓
+AllocationReserved Event
+  ↓
+Kafka
+  ↓
+Consumers
+  ├─ Picking preparation
+  ├─ Notification
+  ├─ Audit
+  └─ Analytics
+```
+
+핵심 학습 항목:
+
+- producer / consumer
+- partition key
+- ordering
+- consumer group
+- at-least-once delivery
+- duplicate event
+- retry / DLQ
+
+### Outbox Pattern 검토
+
+DB commit과 Kafka publish 사이의 dual-write 문제를 해결하기 위해 Outbox Pattern 적용 후보.
+
+```text
+Transaction
+├─ inventory update
+├─ allocation insert
+└─ outbox_event insert
+
+commit
+↓
+outbox publisher
+↓
+Kafka
+```
+
+측정:
+
+- API latency
+- event publish latency
+- consumer lag
+- throughput
+- DB write 증가량
+
+최종 tag:
+
+```text
+v4-kafka
+```
+
+---
+
+# 13. V5 - Resilience / Idempotency / Recovery
+
+## 목적
+
+단순 성능 실험을 넘어, 실제 운영에서 발생하는 재시도 / 장애 / 중복 / 부분 실패를 견디는 구조로 확장.
+
+## 핵심 항목
+
+### 13.1 Idempotency
+
+현재 requestId를 활용하여 duplicate request 방지.
+
+예:
+
+```text
+UNIQUE(request_id)
+```
+
+같은 request가 재전송되어도 allocation이 중복 생성되지 않아야 함.
+
+검증:
+
+```text
+동일 requestId 100회 전송
+→ 실제 allocation 1건
+```
+
+### 13.2 Retry Policy
+
+- retry 대상 exception 구분
+- max attempts
+- exponential backoff
+- jitter
+- retry storm 방지
+
+### 13.3 Timeout
+
+- DB lock timeout
+- HTTP timeout
+- Redis timeout
+- Kafka producer timeout
+
+### 13.4 Circuit Breaker
+
+Redis/Kafka/외부 시스템 장애 시 적용 후보.
+
+Resilience4j 등 검토 가능.
+
+### 13.5 DLQ
+
+Kafka consumer 반복 실패 이벤트를 DLQ로 이동.
+
+### 13.6 Recovery / Reconciliation
+
+재고 정합성 검증 job.
+
+```sql
+SELECT
+    inventory.reserved_quantity,
+    SUM(inventory_allocation.quantity)
+```
+
+불일치 탐지.
+
+자동 보정 여부는 별도 정책으로 분리.
+
+### 13.7 장애 실험
+
+예:
+
+- allocation commit 직후 app kill
+- Redis down
+- Kafka down
+- consumer crash
+- DB restart
+- duplicate request
+- timeout 후 client retry
+
+목표:
+
+```text
+중복 allocation 없음
+재고 불변식 유지
+이벤트 재처리 가능
+복구 가능
+```
+
+최종 tag:
+
+```text
+v5-resilience
+```
+
+---
+
+# 14. 전체 로드맵
+
+```text
+V0 Naive
+│
+│  Lost Update / Over-allocation 재현
+│
+├─ V1 Optimistic
+│     ├─ No Retry
+│     └─ Retry
+│
+├─ V1 Pessimistic
+│
+└─ V1 Atomic  ← 최종 선택
+       │
+       ▼
+V2 DB Optimization
+       │
+       ▼
+V3 Redis
+       │
+       ▼
+V4 Kafka / Event Driven
+       │
+       ▼
+V5 Resilience / Idempotency / Recovery
+```
+
+---
+
+# 15. 다음 세션에서 바로 시작할 작업
+
+현재 checkout branch:
+
+```text
+experiment/v2-db-optimized
+```
+
+바로 해야 할 일:
+
+1. Spring Boot SQL DEBUG 임시 활성화
+2. Allocation 단건 성공 요청 1개 실행
+3. 실행된 SQL 전체 순서 기록
+4. Allocation OOS 요청 1개 실행
+5. 성공 path / OOS path의 SQL 개수 비교
+6. PostgreSQL `EXPLAIN ANALYZE` 실행
+7. `inventory(product_id, warehouse_id)` index 사용 여부 확인
+8. 불필요한 Product/Warehouse/Inventory SELECT 후보 찾기
+9. 변경 전 V1 Atomic baseline 수치 보존
+10. 하나씩 최적화하고 동일 k6 테스트 반복
+
+V2에서 가장 중요한 원칙:
+
+> **한 번에 여러 최적화를 섞지 않는다.**
+
+예:
+
+```text
+baseline
+→ SELECT 제거
+→ 측정
+→ native UPDATE
+→ 측정
+→ pool tuning
+→ 측정
+```
+
+그래야 무엇 때문에 빨라졌거나 느려졌는지 설명할 수 있다.
+
+---
+
+# 16. 실험 전체에서 유지해야 할 규칙
+
+- 정합성이 깨진 성능 개선은 실패
+- 매 테스트 전 DB 상태 확인
+- 동일 workload 유지
+- 첫 run cold-start 영향 구분
+- 가능한 한 5회 반복
+- 평균만 보지 말고 median / p95 함께 기록
+- throughput만 보지 말고 business outcome 확인
+- DB row lock / transaction duration / connection pool을 함께 본다
+- 모든 실험은 branch / tag로 상태 보존
+- 포트폴리오에서는 “무엇을 적용했다”보다 “왜 바꿨고, 무엇을 측정했고, 어떤 trade-off를 발견했는가”를 설명한다
+
+---
+
+# 17. V2 - DB Optimization 결과
+
+## 17.1 SQL 관측과 실행 계획
+
+V1 Atomic 성공 경로를 SQL DEBUG로 관측한 결과, Atomic UPDATE 이후 Product, Warehouse, Inventory 전체 entity 조회와 주문 상태 변경에 따른 추가 UPDATE가 발생했다.
+
+```text
+UPDATE inventory (atomic reservation)
+SELECT product
+SELECT warehouse
+SELECT inventory
+INSERT outbound_order
+INSERT inventory_allocation
+UPDATE outbound_order
+COMMIT
+```
+
+`EXPLAIN (ANALYZE, BUFFERS)` 결과 inventory table은 4행뿐이라 `Seq Scan`이 선택됐다.
+
+```text
+Rows Removed by Filter: 3
+actual scan time: 0.009ms
+Buffers: shared hit=1
+```
+
+이는 작은 table에서 한 페이지를 읽어 4행을 검사하는 비용이 index 접근보다 낮기 때문이다. `(product_id, warehouse_id)`에는 기존 `UNIQUE` 제약조건으로 생성된 복합 unique index가 존재하므로, 동일 index를 추가하지 않았다. 이 HOT SKU 부하에서 주요 병목은 index lookup이 아니라 같은 inventory row의 경쟁과 commit까지의 transaction 작업량이다.
+
+## 17.2 적용한 변경
+
+Atomic Conditional Update와 early fast-fail은 유지했다. 재고 수량 판단은 계속 Atomic UPDATE의 affected row count가 기준이다.
+
+1. Product와 Warehouse는 `getReferenceById()`로 association만 연결해 entity SELECT를 제거했다.
+2. Inventory는 전체 entity 대신 ID만 조회하고 `getReferenceById(inventoryId)`로 InventoryAllocation의 FK를 연결했다.
+3. `order.allocate()`를 `outboundOrderRepository.save(order)` 전에 호출해 `ALLOCATED` 상태를 최초 INSERT에 포함하고 dirty-checking UPDATE를 제거했다.
+
+변경 후 성공 경로는 아래 DB 작업을 목표로 한다.
+
+```text
+UPDATE inventory (atomic reservation)
+SELECT inventory.id
+INSERT outbound_order
+INSERT inventory_allocation
+COMMIT
+```
+
+OOS 요청은 Atomic UPDATE 직후 종료하므로, 재고가 모두 소진된 뒤 발생하는 900개 요청의 불필요한 조회·객체 생성·rollback 준비를 피한다.
+
+## 17.3 동일 조건 k6 결과
+
+조건은 V1 Atomic baseline과 동일하다.
+
+```text
+100 VUs
+1000 shared iterations
+HOT SKU 1개
+initial on_hand_quantity = 100
+initial reserved_quantity = 0
+quantity = 1
+```
+
+매 run 전 `inventory_allocation`, `outbound_order`를 삭제하고 대상 inventory의 `reserved_quantity`를 0으로 초기화했다.
+
+| Run | Success | OOS | Unexpected Error | RPS | Avg | Median | p90 | p95 |
+|---|---:|---:|---:|---:|---:|---:|---:|---:|
+| 1 | 100 | 900 | 0 | 2173.83 | 43.08ms | 7.50ms | 182.55ms | 264.78ms |
+| 2 | 100 | 900 | 0 | 3380.82 | 26.79ms | 8.49ms | 101.03ms | 149.28ms |
+| 3 | 100 | 900 | 0 | 2678.85 | 34.40ms | 6.55ms | 145.98ms | 192.38ms |
+| 4 | 100 | 900 | 0 | 3624.73 | 24.01ms | 8.00ms | 87.12ms | 121.03ms |
+| 5 | 100 | 900 | 0 | 3784.49 | 23.35ms | 8.25ms | 87.02ms | 120.65ms |
+
+모든 run에서 다음 정합성 조건을 만족했다.
+
+```text
+Success = 100
+OutOfStock = 900
+Over-allocation = 0
+Unexpected Error = 0
+```
+
+## 17.4 V1 Atomic baseline 대비
+
+| 지표 | V1 Atomic 5회 중앙값 | V2 5회 중앙값 | 변화 |
+|---|---:|---:|---:|
+| RPS | 2420.09 | 3380.82 | **+39.7%** |
+| Avg | 38.84ms | 26.79ms | **-31.0%** |
+| Median | 6.72ms | 8.00ms | +19.0% |
+| p95 | 225.47ms | 149.28ms | **-33.8%** |
+
+V2 전체 5회 평균은 다음과 같다.
+
+```text
+RPS = 3128.54 req/s
+Avg = 30.33ms
+Median = 7.76ms
+p90 = 120.74ms
+p95 = 169.63ms
+```
+
+run 1은 다른 run보다 낮은 RPS와 높은 p95를 기록했지만 임의로 제외하지 않고 5회 중앙값에 반영했다. run 2~5 평균은 RPS 3367.22 req/s, Avg 27.14ms, p95 145.84ms이다.
+
+## 17.5 V2 결론
+
+Product/Warehouse/Inventory의 불필요한 entity 조회와 주문 상태 UPDATE를 줄여, inventory row lock을 획득한 뒤 commit까지의 DB 작업량을 축소했다. 그 결과 정합성을 유지하면서 V1 Atomic baseline 대비 5회 중앙 RPS는 39.7% 증가했고 p95는 33.8% 감소했다.
+
+Median latency는 소폭 상승했지만, V2의 종료 조건인 정합성 유지, DB round trip 감소, RPS 개선, p95 개선을 모두 만족했다. 따라서 V2는 `v2-db-optimized` 태그로 보존할 수 있는 완료 상태다.

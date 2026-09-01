@@ -10,7 +10,16 @@ import java.util.Optional;
 
 public interface InventoryRepository extends JpaRepository<Inventory, Long> {
 
-    Optional<Inventory> findByProductIdAndWarehouseId(Long productId, Long warehouseId);
+    @Query("""
+            select i.id
+            from Inventory i
+            where i.product.id = :productId
+            and i.warehouse.id = :warehouseId
+            """)
+    Optional<Long> findByProductIdAndWarehouseId(
+            @Param("productId") Long productId,
+            @Param("warehouseId") Long warehouseId
+    );
 
     @Modifying
     @Query(
