@@ -5,6 +5,7 @@ build/
 !**/src/main/**/build/
 !**/src/test/**/build/
 application.yaml
+application-redis.yaml
 
 ### STS ###
 .apt_generated
