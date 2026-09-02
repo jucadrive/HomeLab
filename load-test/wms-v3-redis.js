@@ -11,14 +11,14 @@ const outOfStockCount = new Counter('out_of_stock');
 const unexpectedErrorCount = new Counter('unexpected_error');
 
 export const options = {
-    vus: 100,
-    iterations: 1000,
+    vus: 300,
+    iterations: 3000,
 
     thresholds: {
         http_req_failed: ['rate==0'],
         unexpected_error: ['count==0'],
         allocation_success: ['count==100'],
-        out_of_stock: ['count==900'],
+        out_of_stock: ['count==2900'],
     },
 };
 
