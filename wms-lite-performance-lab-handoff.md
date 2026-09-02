@@ -515,6 +515,10 @@ main (V0 naive baseline)
 └─ experiment/v1-atomic
        │
        └─ experiment/v2-db-optimized
+              │
+              └─ experiment/v3-redis
+                     │
+                     └─ experiment/v4-kafka-outbox
 ```
 
 현재 상태:
@@ -524,7 +528,9 @@ main (V0 naive baseline)
 - `v1-optimistic-retry` tag 존재
 - `v1-pessimistic` tag 존재
 - `v1-atomic` tag 존재
-- `experiment/v2-db-optimized` 생성 및 checkout 완료
+- `v2-db-optimized` tag 존재
+- `v3-redis` tag 존재
+- `experiment/v4-kafka-outbox`에서 V4 구현 및 측정 완료
 
 main은 V0 재현용 baseline으로 유지한다.
 
@@ -974,44 +980,31 @@ V5 Resilience / Idempotency / Recovery
 
 ---
 
-# 15. 다음 세션에서 바로 시작할 작업
+# 15. 현재 상태와 다음 단계
 
 현재 checkout branch:
 
 ```text
-experiment/v2-db-optimized
+experiment/v4-kafka-outbox
 ```
 
-바로 해야 할 일:
+완료한 단계:
 
-1. Spring Boot SQL DEBUG 임시 활성화
-2. Allocation 단건 성공 요청 1개 실행
-3. 실행된 SQL 전체 순서 기록
-4. Allocation OOS 요청 1개 실행
-5. 성공 path / OOS path의 SQL 개수 비교
-6. PostgreSQL `EXPLAIN ANALYZE` 실행
-7. `inventory(product_id, warehouse_id)` index 사용 여부 확인
-8. 불필요한 Product/Warehouse/Inventory SELECT 후보 찾기
-9. 변경 전 V1 Atomic baseline 수치 보존
-10. 하나씩 최적화하고 동일 k6 테스트 반복
+1. V2: DB round trip 감소 및 Atomic Update 유지
+2. V3: Redis Lua로 품절 요청 DB offload
+3. V4: Transactional Outbox와 Kafka 발행/소비, Kafka 장애 복구 검증
 
-V2에서 가장 중요한 원칙:
+다음 단계는 V5 Resilience / Idempotency / Recovery다.
 
-> **한 번에 여러 최적화를 섞지 않는다.**
+우선순위:
 
-예:
+1. 동일 `requestId` 재전송 시 allocation이 한 번만 생성되는지 검증
+2. Outbox/Kafka 중복 발행을 Consumer가 안전하게 무시하도록 멱등 처리
+3. Kafka consumer 실패 retry, backoff, DLQ 설계
+4. Redis 감소 후 DB transaction 실패 시 재고 불일치 탐지 및 reconciliation
+5. Redis/Kafka/DB 장애 시나리오를 각각 재현하고 복구 결과 기록
 
-```text
-baseline
-→ SELECT 제거
-→ 측정
-→ native UPDATE
-→ 측정
-→ pool tuning
-→ 측정
-```
-
-그래야 무엇 때문에 빨라졌거나 느려졌는지 설명할 수 있다.
+V5에서도 한 번에 여러 변경을 섞지 않고, 변경 전후의 정합성·business outcome·RPS·p95를 같은 조건에서 기록한다.
 
 ---
 
@@ -1135,3 +1128,182 @@ run 1은 다른 run보다 낮은 RPS와 높은 p95를 기록했지만 임의로 
 Product/Warehouse/Inventory의 불필요한 entity 조회와 주문 상태 UPDATE를 줄여, inventory row lock을 획득한 뒤 commit까지의 DB 작업량을 축소했다. 그 결과 정합성을 유지하면서 V1 Atomic baseline 대비 5회 중앙 RPS는 39.7% 증가했고 p95는 33.8% 감소했다.
 
 Median latency는 소폭 상승했지만, V2의 종료 조건인 정합성 유지, DB round trip 감소, RPS 개선, p95 개선을 모두 만족했다. 따라서 V2는 `v2-db-optimized` 태그로 보존할 수 있는 완료 상태다.
+
+---
+
+# 18. V3 - Redis Lua 재고 게이트 결과
+
+## 18.1 목적과 설계
+
+V2의 Atomic Conditional Update는 정합성을 보장하지만, 재고가 소진된 뒤에도 모든 요청이 DB의 HOT inventory row까지 도달한다. V3의 목표는 **품절 요청을 Redis에서 먼저 차단해 DB HOT row 경쟁을 줄이는 것**이다.
+
+Redis와 Kafka는 역할이 다르다. Redis는 할당 요청의 동기 경로에 있고, Kafka는 할당 이후 이벤트의 비동기 경로에 있다.
+
+```text
+Client
+  ↓
+Redis Lua: 가용 재고 확인 및 감소
+  ├─ 재고 부족 → 즉시 OutOfStock 응답 (DB 미접근)
+  └─ 예약 가능 → DB Atomic Conditional Update
+                    ↓
+               주문/할당 저장
+```
+
+Lua script는 Redis 카운터의 가용 수량 확인과 감소를 하나의 atomic operation으로 수행한다. Redis에서 성공한 요청도 DB Atomic Update와 주문/할당 저장을 수행한다. 즉 Redis가 DB의 재고 정합성 처리 전체를 대체한 것은 아니며, 특히 2,900건의 품절 요청을 DB에 보내지 않는 fast-fail 게이트 역할을 한다.
+
+## 18.2 테스트 조건
+
+V2의 100 VU / 1,000 요청 결과와 별도로, Redis의 DB offload 효과를 확인하기 위해 더 높은 동일 비율의 workload를 사용했다.
+
+```text
+300 VUs
+3000 shared iterations
+HOT SKU 1개
+initial stock = 100
+quantity = 1
+예상: Success 100 / OutOfStock 2900
+```
+
+매 run 전 PostgreSQL의 주문·할당·예약 수량과 Redis 재고 키를 초기화했다. V3와 이후 V4 비교는 모두 이 조건으로 수행했다.
+
+## 18.3 5회 반복 결과
+
+| Run | Success | OOS | Unexpected Error | RPS | Avg | Median | p90 | p95 |
+|---|---:|---:|---:|---:|---:|---:|---:|---:|
+| 1 | 100 | 2900 | 0 | 5775.66 | 33.46ms | 19.98ms | 38.00ms | 43.99ms |
+| 2 | 100 | 2900 | 0 | 7454.87 | 30.71ms | 21.99ms | 36.69ms | 48.26ms |
+| 3 | 100 | 2900 | 0 | 7322.55 | 29.39ms | 20.91ms | 31.99ms | 39.40ms |
+| 4 | 100 | 2900 | 0 | 9865.88 | 27.00ms | 23.71ms | 32.80ms | 38.97ms |
+| 5 | 100 | 2900 | 0 | 10589.35 | 25.91ms | 21.31ms | 33.63ms | 42.79ms |
+
+5회 중앙값:
+
+```text
+RPS = 7454.87 req/s
+Avg = 29.39ms
+Median = 21.31ms
+p90 = 33.63ms
+p95 = 42.79ms
+```
+
+## 18.4 V2 대비 해석
+
+V2의 300 VU / 3,000 요청 기준 중앙값(RPS 5155.94, Avg 53.32ms, Median 27.87ms, p90 155.92ms, p95 262.18ms)과 비교하면 V3는 다음 변화를 보였다.
+
+| 지표 | V2 DB Optimized | V3 Redis Lua | 변화 |
+|---|---:|---:|---:|
+| RPS | 5155.94 | 7454.87 | **+44.6%** |
+| Avg | 53.32ms | 29.39ms | **-44.9%** |
+| Median | 27.87ms | 21.31ms | **-23.5%** |
+| p90 | 155.92ms | 33.63ms | **-78.4%** |
+| p95 | 262.18ms | 42.79ms | **-83.7%** |
+
+2,900건의 품절 요청이 Redis에서 종료되면서 DB lock wait, connection 사용, transaction rollback 준비 작업이 크게 줄었다. 특히 tail latency 감소가 가장 크다.
+
+## 18.5 V3 결론과 주의점
+
+V3는 품절 비율이 높은 HOT SKU workload에서 Redis Lua gate가 DB offload에 효과적임을 보였다. 다만 Redis 감소 후 DB 작업이 실패하면 양쪽 재고 카운터가 어긋날 수 있으므로, 운영 설계에서는 보상 처리·재고 재동기화·Redis 장애 시 정책을 추가로 검토해야 한다. Redis는 DB 정합성 모델을 제거하는 수단이 아니라, DB까지 도달할 불필요한 품절 요청을 줄이는 성능 계층으로 사용한다.
+
+---
+
+# 19. V4 - Transactional Outbox + Kafka 결과
+
+## 19.1 목적과 설계
+
+V4의 목적은 재고 할당 자체를 Kafka consumer로 넘기는 것이 아니다. 할당 후 발생하는 알림, 배송 연동, 감사 로그, 분석 적재 같은 **후속 작업을 API 요청 경로와 분리하고 이벤트 유실을 방지**하는 것이다.
+
+```text
+Allocation API transaction
+├─ inventory Atomic Conditional Update
+├─ outbound_order / inventory_allocation 저장
+└─ outbox_event INSERT (PENDING)
+        ↓ commit
+
+OutboxEventPublisher (별도 scheduler)
+├─ PENDING / FAILED 이벤트를 id ASC로 최대 100건 조회
+├─ Kafka topic: allocation.reserved.v1 발행
+└─ 성공 시 PUBLISHED 갱신
+        ↓
+AllocationReservedConsumer (@KafkaListener)
+└─ 메시지 수신 후 후속 처리 담당
+```
+
+Publisher는 `@Scheduled(fixedDelayString = "${app.kafka.outbox.publish-delay}")`로 실행되며 설정값은 1,000ms다. `fixedDelay`이므로 정확히 1초마다 시작하는 것이 아니라, 이전 발행 작업이 끝난 뒤 1초 후 다음 polling을 시작한다.
+
+Consumer는 outbox 상태를 바꾸지 않는다. `PUBLISHED` 전환은 Kafka 전송에 성공한 Publisher가 수행한다.
+
+## 19.2 장애 복구 검증
+
+Kafka 컨테이너를 중단한 상태에서, 중복되지 않는 `orderId`와 `requestId`로 할당 API를 호출했다.
+
+```text
+Kafka down
+→ Allocation API 성공
+→ 재고/주문/할당 DB transaction commit
+→ outbox_event = PENDING 보존
+
+Kafka restart
+→ Publisher가 미발행 event를 조회해 재발행
+→ outbox_event = PUBLISHED 전환
+→ KafkaListener 소비 로그 확인
+```
+
+따라서 Kafka 장애가 재고 할당의 동기 transaction을 실패시키지 않으며, 발행하지 못한 이벤트가 DB에 남아 Kafka 복구 후 처리되는 것을 확인했다.
+
+현재 방식은 at-least-once delivery다. Kafka 전송 성공 후 `PUBLISHED` 갱신 전에 process가 종료되면 동일 이벤트가 재발행될 수 있다. 이후 Consumer는 event ID 또는 business key를 기준으로 멱등 처리해야 한다.
+
+## 19.3 부하 테스트 조건
+
+V3와 완전히 동일한 workload를 사용했다.
+
+```text
+300 VUs
+3000 shared iterations
+HOT SKU 1개
+initial stock = 100
+quantity = 1
+예상: Success 100 / OutOfStock 2900
+Redis와 Kafka profile 활성화
+```
+
+매 run 전 PostgreSQL과 Redis 재고를 초기화했다. Kafka는 실행 상태로 유지했고, 실행 후 `outbox_event`의 100건이 모두 `PUBLISHED`가 됨을 확인했다.
+
+## 19.4 5회 반복 결과
+
+| Run | Success | OOS | Unexpected Error | RPS | Avg | Median | p90 | p95 |
+|---|---:|---:|---:|---:|---:|---:|---:|---:|
+| 1 | 100 | 2900 | 0 | 5716.75 | 35.35ms | 23.36ms | 36.23ms | 41.97ms |
+| 2 | 100 | 2900 | 0 | 6496.04 | 29.85ms | 19.32ms | 27.86ms | 39.61ms |
+| 3 | 100 | 2900 | 0 | 8378.08 | 30.90ms | 24.16ms | 45.90ms | 46.91ms |
+| 4 | 100 | 2900 | 0 | 7273.13 | 29.64ms | 21.89ms | 29.89ms | 42.07ms |
+| 5 | 100 | 2900 | 0 | 7952.21 | 31.95ms | 26.34ms | 35.35ms | 39.11ms |
+
+5회 중앙값:
+
+```text
+RPS = 7273.13 req/s
+Avg = 30.90ms
+Median = 23.36ms
+p90 = 35.35ms
+p95 = 41.97ms
+```
+
+## 19.5 V3 대비 해석
+
+| 지표 | V3 Redis Lua | V4 Redis + Outbox/Kafka | 변화 |
+|---|---:|---:|---:|
+| RPS | 7454.87 | 7273.13 | -2.4% |
+| Avg | 29.39ms | 30.90ms | +5.1% |
+| Median | 21.31ms | 23.36ms | +9.6% |
+| p90 | 33.63ms | 35.35ms | +5.1% |
+| p95 | 42.79ms | 41.97ms | -1.9% |
+
+V4는 할당 성공 요청에 JSON 직렬화와 `outbox_event INSERT`가 추가된다. 따라서 V3보다 RPS와 latency가 소폭 불리한 것은 자연스러운 비용이다. 다만 5회 중앙값 기준 RPS 차이는 2.4%, p95는 동등한 수준이며, 정합성과 API 성공률은 유지됐다.
+
+이 workload에서는 3,000건 중 100건만 실제로 할당에 성공해 Outbox를 생성한다. 또한 k6 실행 시간은 Publisher의 1초 polling 간격보다 짧을 수 있다. 그러므로 이 API 성능 실험은 Kafka network 처리 비용보다는 **Outbox INSERT가 요청 경로에 추가한 비용**을 주로 측정한다.
+
+## 19.6 V4 결론
+
+V4는 V3의 Redis fast-fail 및 DB Atomic Update 정합성을 유지하면서, Kafka 장애에도 이벤트를 잃지 않는 Transactional Outbox를 추가했다. API 성능을 유의미하게 훼손하지 않고 후속 처리의 비동기화와 장애 복구 기반을 확보했다.
+
+다음 V5에서는 Consumer 멱등성, duplicate event, retry/backoff, DLQ, Redis/DB reconciliation을 검증한다.

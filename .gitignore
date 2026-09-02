@@ -6,6 +6,7 @@ build/
 !**/src/test/**/build/
 application.yaml
 application-redis.yaml
+application-kafka.yaml
 
 ### STS ###
 .apt_generated
