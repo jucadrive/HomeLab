@@ -1,0 +1,148 @@
+{
+    "root_group": {
+        "name": "",
+        "path": "",
+        "id": "d41d8cd98f00b204e9800998ecf8427e",
+        "groups": {},
+        "checks": {
+                "response status is 200": {
+                    "name": "response status is 200",
+                    "path": "::response status is 200",
+                    "id": "1119f4883e70b9c066ed858b5348728c",
+                    "passes": 100,
+                    "fails": 0
+                },
+                "response has orderId": {
+                    "name": "response has orderId",
+                    "path": "::response has orderId",
+                    "id": "70c4f58c6b0f43aa704dca93dd3ca2c0",
+                    "passes": 100,
+                    "fails": 0
+                }
+            }
+    },
+    "metrics": {
+        "http_req_tls_handshaking": {
+            "p(90)": 0,
+            "p(95)": 0,
+            "avg": 0,
+            "min": 0,
+            "med": 0,
+            "max": 0
+        },
+        "http_req_duration": {
+            "max": 45.4385,
+            "p(90)": 6.239380000000109,
+            "p(95)": 28.885194999999992,
+            "avg": 5.3329210000000025,
+            "min": 1.5679,
+            "med": 2.4075
+        },
+        "http_req_receiving": {
+            "p(90)": 0.7268,
+            "p(95)": 0.7519,
+            "avg": 0.236375,
+            "min": 0,
+            "med": 0,
+            "max": 0.9908
+        },
+        "iterations": {
+            "count": 100,
+            "rate": 1345.8461132637171
+        },
+        "http_req_sending": {
+            "min": 0,
+            "med": 0,
+            "max": 1.4187,
+            "p(90)": 0,
+            "p(95)": 0.5336,
+            "avg": 0.05810599999999999
+        },
+        "http_reqs": {
+            "count": 100,
+            "rate": 1345.8461132637171
+        },
+        "http_req_duration{expected_response:true}": {
+            "avg": 5.3329210000000025,
+            "min": 1.5679,
+            "med": 2.4075,
+            "max": 45.4385,
+            "p(90)": 6.239380000000109,
+            "p(95)": 28.885194999999992
+        },
+        "http_req_blocked": {
+            "min": 0,
+            "med": 0,
+            "max": 18.5272,
+            "p(90)": 2.2227200000001446,
+            "p(95)": 17.9917,
+            "avg": 1.7885830000000005
+        },
+        "http_req_waiting": {
+            "min": 1.0259,
+            "med": 2.348,
+            "max": 44.3607,
+            "p(90)": 5.317490000000095,
+            "p(95)": 28.351594999999993,
+            "avg": 5.03844
+        },
+        "data_received": {
+            "count": 13900,
+            "rate": 187072.6097436567
+        },
+        "order_id_mismatch": {
+            "count": 0,
+            "rate": 0,
+            "thresholds": {
+                "count==0": false
+            }
+        },
+        "http_req_failed": {
+            "passes": 0,
+            "fails": 100,
+            "thresholds": {
+                "rate==0": false
+            },
+            "value": 0
+        },
+        "iteration_duration": {
+            "min": 1.5679,
+            "med": 2.67205,
+            "max": 62.8966,
+            "p(90)": 8.035740000000263,
+            "p(95)": 46.84556,
+            "avg": 7.255443000000002
+        },
+        "http_req_connecting": {
+            "avg": 0.075034,
+            "min": 0,
+            "med": 0,
+            "max": 1.0705,
+            "p(90)": 0.05369000000000458,
+            "p(95)": 0.5369
+        },
+        "data_sent": {
+            "count": 25500,
+            "rate": 343190.7588822479
+        },
+        "unexpected_error": {
+            "count": 0,
+            "rate": 0,
+            "thresholds": {
+                "count==0": false
+            }
+        },
+        "checks": {
+            "passes": 200,
+            "fails": 0,
+            "value": 1
+        },
+        "idempotent_success": {
+            "count": 100,
+            "rate": 1345.8461132637171,
+            "thresholds": {
+                "count==100": false
+            }
+        }
+    }
+}

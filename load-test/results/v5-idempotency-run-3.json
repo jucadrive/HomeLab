@@ -1,0 +1,148 @@
+{
+    "root_group": {
+        "checks": {
+            "response status is 200": {
+                "name": "response status is 200",
+                "path": "::response status is 200",
+                "id": "1119f4883e70b9c066ed858b5348728c",
+                "passes": 100,
+                "fails": 0
+            },
+            "response has orderId": {
+                "id": "70c4f58c6b0f43aa704dca93dd3ca2c0",
+                "passes": 100,
+                "fails": 0,
+                "name": "response has orderId",
+                "path": "::response has orderId"
+            }
+        },
+        "name": "",
+        "path": "",
+        "id": "d41d8cd98f00b204e9800998ecf8427e",
+        "groups": {}
+    },
+    "metrics": {
+        "checks": {
+            "passes": 200,
+            "fails": 0,
+            "value": 1
+        },
+        "data_sent": {
+            "rate": 420381.4095800802,
+            "count": 25500
+        },
+        "http_req_waiting": {
+            "avg": 3.955359999999995,
+            "min": 0.5097,
+            "med": 1.6024,
+            "max": 37.9992,
+            "p(90)": 3.1426500000001187,
+            "p(95)": 26.197714999999988
+        },
+        "http_req_failed": {
+            "passes": 0,
+            "fails": 100,
+            "thresholds": {
+                "rate==0": false
+            },
+            "value": 0
+        },
+        "http_req_duration{expected_response:true}": {
+            "avg": 4.2086989999999975,
+            "min": 0.572,
+            "med": 1.6294,
+            "max": 37.9992,
+            "p(90)": 3.6962200000001184,
+            "p(95)": 26.197714999999988
+        },
+        "unexpected_error": {
+            "count": 0,
+            "rate": 0,
+            "thresholds": {
+                "count==0": false
+            }
+        },
+        "data_received": {
+            "count": 13900,
+            "rate": 229149.082084828
+        },
+        "http_req_connecting": {
+            "min": 0,
+            "med": 0,
+            "max": 1.0726,
+            "p(90)": 0.10726000000000914,
+            "p(95)": 1.0726,
+            "avg": 0.10725999999999997
+        },
+        "http_reqs": {
+            "rate": 1648.5545473728635,
+            "count": 100
+        },
+        "iterations": {
+            "count": 100,
+            "rate": 1648.5545473728635
+        },
+        "http_req_receiving": {
+            "avg": 0.18620699999999993,
+            "min": 0,
+            "med": 0,
+            "max": 0.8936,
+            "p(90)": 0.8829,
+            "p(95)": 0.8936
+        },
+        "iteration_duration": {
+            "med": 1.6362,
+            "max": 55.7483,
+            "p(90)": 5.536890000000275,
+            "p(95)": 43.96182499999999,
+            "avg": 6.02039199999999,
+            "min": 0.572
+        },
+        "order_id_mismatch": {
+            "count": 0,
+            "rate": 0,
+            "thresholds": {
+                "count==0": false
+            }
+        },
+        "idempotent_success": {
+            "rate": 1648.5545473728635,
+            "count": 100,
+            "thresholds": {
+                "count==100": false
+            }
+        },
+        "http_req_sending": {
+            "avg": 0.06713200000000001,
+            "min": 0,
+            "med": 0,
+            "max": 1.2034,
+            "p(90)": 0.5371400000000001,
+            "p(95)": 0.5385
+        },
+        "http_req_blocked": {
+            "min": 0,
+            "med": 0,
+            "max": 17.226,
+            "p(90)": 2.1681200000001395,
+            "p(95)": 17.226,
+            "avg": 1.7240719999999998
+        },
+        "http_req_tls_handshaking": {
+            "med": 0,
+            "max": 0,
+            "p(90)": 0,
+            "p(95)": 0,
+            "avg": 0,
+            "min": 0
+        },
+        "http_req_duration": {
+            "avg": 4.2086989999999975,
+            "min": 0.572,
+            "med": 1.6294,
+            "max": 37.9992,
+            "p(90)": 3.6962200000001184,
+            "p(95)": 26.197714999999988
+        }
+    }
+}

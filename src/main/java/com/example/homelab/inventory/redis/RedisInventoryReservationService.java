@@ -6,6 +6,7 @@ import org.springframework.data.redis.core.script.DefaultRedisScript;
 import org.springframework.stereotype.Service;
 
 import java.util.List;
+import java.util.Optional;
 
 @Service
 @RequiredArgsConstructor
@@ -48,6 +49,18 @@ public class RedisInventoryReservationService {
                 key(productId, warehouseId),
                 quantity
         );
+    }
+
+    public Optional<Long> findAvailableQuantity(Long productId, Long warehouseId) {
+        String value = redisTemplate.opsForValue().get(
+                key(productId, warehouseId)
+        );
+
+        if (value == null) {
+            return Optional.empty();
+        }
+
+        return Optional.of(Long.parseLong(value));
     }
 
     private String key(Long productId, Long warehouseId) {

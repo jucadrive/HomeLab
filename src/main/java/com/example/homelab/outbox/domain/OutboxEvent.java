@@ -5,6 +5,7 @@ import lombok.Getter;
 import org.hibernate.annotations.JdbcTypeCode;
 import org.hibernate.type.SqlTypes;
 
+import java.time.Duration;
 import java.time.LocalDateTime;
 
 @Entity
@@ -42,6 +43,9 @@ public class OutboxEvent {
     @Column(name = "published_at")
     private LocalDateTime publishedAt;
 
+    @Column(name = "next_attempt_at")
+    private LocalDateTime nextAttemptAt;
+
     protected OutboxEvent() {
 
     }
@@ -53,6 +57,7 @@ public class OutboxEvent {
             String payload
     ) {
         OutboxEvent event = new OutboxEvent();
+        LocalDateTime now = LocalDateTime.now();
 
         event.aggregateType = aggregateType;
         event.aggregateId = aggregateId;
@@ -60,7 +65,8 @@ public class OutboxEvent {
         event.payload = payload;
         event.status = OutboxEventStatus.PENDING;
         event.retryCount = 0;
-        event.occurredAt = LocalDateTime.now();
+        event.occurredAt = now;
+        event.nextAttemptAt = now;
 
         return event;
     }
@@ -68,10 +74,26 @@ public class OutboxEvent {
     public void markPublished() {
         this.status = OutboxEventStatus.PUBLISHED;
         this.publishedAt = LocalDateTime.now();
+        this.nextAttemptAt = null;
     }
 
-    public void markFailed() {
-        this.status = OutboxEventStatus.FAILED;
+    public void markFailed(int maxAttempts, Duration retryDelay) {
         this.retryCount++;
+
+        if (retryCount >= maxAttempts) {
+            this.status = OutboxEventStatus.DEAD;
+            this.nextAttemptAt = null;
+            return;
+        }
+
+        this.status = OutboxEventStatus.FAILED;
+        this.nextAttemptAt = LocalDateTime.now().plus(retryDelay);
+    }
+
+    public void requeue() {
+        this.status = OutboxEventStatus.PENDING;
+        this.retryCount = 0;
+        this.publishedAt = null;
+        this.nextAttemptAt = LocalDateTime.now();
     }
 }

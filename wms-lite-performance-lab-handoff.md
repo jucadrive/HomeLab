@@ -994,17 +994,16 @@ experiment/v4-kafka-outbox
 2. V3: Redis Lua로 품절 요청 DB offload
 3. V4: Transactional Outbox와 Kafka 발행/소비, Kafka 장애 복구 검증
 
-다음 단계는 V5 Resilience / Idempotency / Recovery다.
+V5 Resilience / Idempotency / Recovery 핵심 검증을 완료했다.
 
-우선순위:
+완료 항목:
 
-1. 동일 `requestId` 재전송 시 allocation이 한 번만 생성되는지 검증
-2. Outbox/Kafka 중복 발행을 Consumer가 안전하게 무시하도록 멱등 처리
-3. Kafka consumer 실패 retry, backoff, DLQ 설계
-4. Redis 감소 후 DB transaction 실패 시 재고 불일치 탐지 및 reconciliation
-5. Redis/Kafka/DB 장애 시나리오를 각각 재현하고 복구 결과 기록
+1. 동일 `requestId` 재전송 시 allocation이 한 번만 생성되는 API 멱등성
+2. Outbox/Kafka 중복 발행을 Consumer가 안전하게 skip하는 Consumer 멱등성
+3. Publisher exponential backoff, DB `DEAD` 격리, 수동 replay
+4. Redis와 DB 장부 가용 재고의 불일치 탐지 및 수동 복구 검증
 
-V5에서도 한 번에 여러 변경을 섞지 않고, 변경 전후의 정합성·business outcome·RPS·p95를 같은 조건에서 기록한다.
+Consumer-side Kafka DLQ는 실제 Consumer가 아직 로그 외의 후속 업무를 수행하지 않으므로 보류했다. 실제 알림·피킹·외부 연동 작업을 추가한 뒤 Consumer 실패 retry/DLQ를 확장한다.
 
 ---
 
@@ -1306,4 +1305,171 @@ V4는 할당 성공 요청에 JSON 직렬화와 `outbox_event INSERT`가 추가�
 
 V4는 V3의 Redis fast-fail 및 DB Atomic Update 정합성을 유지하면서, Kafka 장애에도 이벤트를 잃지 않는 Transactional Outbox를 추가했다. API 성능을 유의미하게 훼손하지 않고 후속 처리의 비동기화와 장애 복구 기반을 확보했다.
 
-다음 V5에서는 Consumer 멱등성, duplicate event, retry/backoff, DLQ, Redis/DB reconciliation을 검증한다.
+V5에서 Consumer 멱등성, duplicate event, Publisher retry/backoff 및 DB 기반 Dead Letter 격리, Redis/DB reconciliation을 검증했다.
+
+---
+
+# 20. V5 - Resilience / Idempotency / Recovery 결과
+
+## 20.1 목적
+
+V5의 목표는 처리량을 높이는 것이 아니라, 재시도·중복 메시지·외부 인프라 장애·Redis/DB 불일치 상황에서도 재고 및 이벤트 처리가 안전하게 복구되는지 확인하는 것이다.
+
+```text
+중복 HTTP 요청
+→ 주문/재고/Outbox가 한 번만 생성되어야 함
+
+중복 Kafka 이벤트
+→ Consumer 후속 처리가 한 번만 수행되어야 함
+
+Kafka publish 실패
+→ 무한 재시도 대신 backoff 후 DEAD 격리, 이후 수동 replay 가능해야 함
+
+Redis/DB 불일치
+→ 자동으로 덮어쓰지 않고 탐지·복구 근거를 제공해야 함
+```
+
+## 20.2 API requestId 멱등성
+
+`outbound_order.request_id`의 기존 UNIQUE 제약을 최종 동시성 방어선으로 사용했다. API는 먼저 `requestId`로 기존 주문을 조회한다.
+
+```text
+동일 requestId + 동일 orderNo/product/warehouse/quantity
+→ 기존 orderId를 HTTP 200으로 반환
+
+동일 requestId + 다른 요청 내용
+→ HTTP 409 IDEMPOTENCY_KEY_REUSED
+```
+
+사전 조회만으로는 동시 요청 경합을 막을 수 없으므로, DB INSERT에서 `DataIntegrityViolationException`이 발생하면 `requestId`로 기존 주문을 다시 조회해 반환한다. 중복 요청이 Redis 재고를 이미 감소시킨 경우에는 DB transaction이 확정되지 않았으므로 `finally`에서 Redis 감소를 보상한다.
+
+### 5회 동시 중복 요청 결과
+
+조건:
+
+```text
+10 VUs
+100 shared iterations
+매 iteration에서 동일한 orderNo / requestId / product / warehouse / quantity 전송
+매 run 전 DB와 Redis 재고 초기화
+```
+
+| Run | HTTP 200 | Unexpected Error | orderId Mismatch | RPS | Avg | Median | p90 | p95 |
+|---|---:|---:|---:|---:|---:|---:|---:|---:|
+| 1 | 100 | 0 | 0 | 945.10 | 8.30ms | 4.79ms | 13.53ms | 32.29ms |
+| 2 | 100 | 0 | 0 | 1345.85 | 5.33ms | 2.41ms | 6.24ms | 28.89ms |
+| 3 | 100 | 0 | 0 | 1648.55 | 4.21ms | 1.63ms | 3.70ms | 26.20ms |
+| 4 | 100 | 0 | 0 | 1384.23 | 5.14ms | 2.13ms | 9.96ms | 25.59ms |
+| 5 | 100 | 0 | 0 | 1603.05 | 3.79ms | 1.17ms | 4.64ms | 24.61ms |
+
+5회 합산:
+
+```text
+총 요청 = 500
+HTTP failure = 0
+idempotent success = 500
+unexpected error = 0
+orderId mismatch = 0
+```
+
+DB와 Redis의 최종 상태도 검증했다.
+
+```text
+outbound_order = 1
+inventory_allocation = 1
+outbox_event = 1
+DB reserved_quantity = 1
+Redis available quantity = 99
+```
+
+이 k6 결과는 V3/V4 throughput과 비교하는 성능 benchmark가 아니다. 최초 한 건만 실제 재고 할당과 Outbox 저장을 수행하고, 나머지는 기존 주문 조회로 완료되는 멱등성 기능 검증이다.
+
+## 20.3 Kafka Consumer 멱등성
+
+Outbox publisher는 `outbox_event.id`를 `outbox-event-id` Kafka header로 전달한다. Consumer는 아래 unique key를 가진 `processed_event` 테이블에 먼저 기록을 시도한다.
+
+```text
+UNIQUE(event_id, consumer_name)
+```
+
+`INSERT ... ON CONFLICT DO NOTHING`의 affected row count로 최초 처리 여부를 원자적으로 판단한다.
+
+```text
+INSERT 성공 (1 row)
+→ 최초 소비, 실제 후속 처리 실행
+
+충돌 (0 row)
+→ 이미 소비한 이벤트, skip
+```
+
+Consumer의 DB 기록과 후속 처리는 하나의 transaction으로 수행한다. 처리 중 예외가 발생하면 `processed_event` 기록도 rollback되어 Kafka 재전달 때 다시 시도할 수 있다. DB commit 뒤 Kafka offset commit 전에 프로세스가 종료되어도, 재전달된 이벤트는 unique key 충돌로 안전하게 skip한다.
+
+동일 Outbox 이벤트의 상태를 의도적으로 `PENDING`으로 되돌려 같은 `outbox_event.id`를 재발행했다. 두 번째 Kafka 메시지에서 `Skipped duplicate AllocationReserved event` 로그를 확인했고, `processed_event`의 `(event_id, consumer_name)` count는 1이었다.
+
+## 20.4 Publisher retry, DB Dead Letter, replay
+
+Kafka publish 실패는 Kafka DLQ topic으로 보낼 수 없다. broker가 중단된 상태에서는 DLQ broker도 사용할 수 없기 때문이다. 따라서 Publisher 실패는 Outbox DB에서 terminal 상태로 격리했다.
+
+```text
+PENDING
+→ publish 실패
+→ FAILED + retry_count 증가 + next_attempt_at 설정
+→ 최대 5번째 실패
+→ DEAD + next_attempt_at = NULL
+```
+
+backoff는 1초, 2초, 4초, 8초로 증가하도록 설정했고 최대 재시도 횟수는 5회다. Kafka producer의 `max.block.ms`를 1초로 설정해 broker metadata 조회 기본 대기(약 60초)가 재시도 간격을 가리는 문제도 제거했다.
+
+Kafka 컨테이너를 중지한 뒤 할당 API를 한 번 호출해 검증했다.
+
+```text
+Allocation API 성공, outbox_event 1행 저장
+→ retry_count / next_attempt_at이 예상 backoff로 갱신
+→ 5번째 실패에서 DEAD
+→ next_attempt_at = NULL
+→ Kafka 재시작 후에도 자동 재발행되지 않음
+```
+
+`POST /api/admin/outbox-events/{eventId}/replay` 관리 API를 추가해 `DEAD` 이벤트만 수동 재발행할 수 있게 했다.
+
+```text
+DEAD
+→ replay API
+→ PENDING, retry_count = 0, next_attempt_at = now
+→ Kafka 재발행
+→ PUBLISHED
+```
+
+Outbox ID는 replay 후에도 유지된다. 따라서 이전에 전달됐던 특수 상황에서도 Consumer의 멱등 키가 동일하게 유지된다. 이 관리 API는 인증이 없는 homelab 검증용이며, 운영 환경에서는 관리자 권한 제어와 replay 감사 이력이 필요하다.
+
+## 20.5 Redis / DB reconciliation
+
+V3의 Redis Lua gate는 Redis 가용 수량을 먼저 감소시키고 DB Atomic Update를 수행한다. 일반적인 runtime exception은 Redis 보상 증가로 처리하지만, process 강제 종료 또는 보상 호출 실패 시 Redis와 DB 장부가 달라질 수 있다.
+
+Reconciliation job은 Redis profile에서 30초마다 모든 inventory에 대해 아래 값을 비교한다.
+
+```text
+DB available = on_hand_quantity - reserved_quantity
+Redis available = inventory:available:{productId:warehouseId}
+```
+
+불일치나 Redis key 누락은 WARN 로그로 남기고 자동 보정은 수행하지 않는다. 활성 요청이 Redis 감소 후 DB commit 전에 있는 순간에는 일시적인 차이가 날 수 있으므로, 실행 중인 트래픽에서 Redis 값을 DB 값으로 즉시 덮어쓰는 것은 위험하다.
+
+검증을 위해 Redis 값만 3 감소시켰다.
+
+```text
+DB available = 100
+Redis available = 97
+difference = -3
+→ mismatch WARN 확인
+```
+
+이후 DB 장부 값인 100으로 Redis key를 수동 복구했고, 다음 reconciliation job에서 `mismatchCount = 0`을 확인했다.
+
+이 검증은 Redis와 DB가 일치한다고 해서 실물 재고까지 일치함을 의미하지는 않는다. 실물 정합성은 입출고 movement ledger 및 cycle count/실사 결과와 DB 장부를 별도로 대조해야 한다.
+
+## 20.6 V5 결론과 범위
+
+V5는 성능 최적화가 아니라 failure mode를 명시하고 복구 경로를 검증한 단계다. API·Consumer·Publisher·Redis projection 각각에서 중복 또는 장애 시 데이터가 어떻게 보존·재시도·격리·복구되는지 확인했다.
+
+현재 Consumer는 로그만 출력한다. Consumer가 실제 외부 API 호출, 알림, 피킹 생성 같은 부작용을 갖게 되면 해당 작업에도 `eventId`를 멱등 키로 전달하고, 반복 실패 메시지를 Kafka Consumer DLQ topic으로 이동하는 retry/DLQ 정책을 추가해야 한다.

@@ -1,11 +1,13 @@
 package com.example.homelab.inventory.repository;
 
 import com.example.homelab.inventory.domain.Inventory;
+import com.example.homelab.inventory.reconciliation.InventoryAvailabilitySnapshot;
 import org.springframework.data.jpa.repository.JpaRepository;
 import org.springframework.data.jpa.repository.Modifying;
 import org.springframework.data.jpa.repository.Query;
 import org.springframework.data.repository.query.Param;
 
+import java.util.List;
 import java.util.Optional;
 
 public interface InventoryRepository extends JpaRepository<Inventory, Long> {
@@ -36,4 +38,15 @@ public interface InventoryRepository extends JpaRepository<Inventory, Long> {
             @Param("warehouseId") Long warehouseId,
             @Param("quantity") int quantity
     );
+
+    @Query("""
+            select new com.example.homelab.inventory.reconciliation.InventoryAvailabilitySnapshot(
+            i.id,
+            i.product.id,
+            i.warehouse.id,
+            i.onHandQuantity - i.reservedQuantity
+            )
+            from Inventory i
+            """)
+    List<InventoryAvailabilitySnapshot> findAllAvailabilitySnapshots();
 }
