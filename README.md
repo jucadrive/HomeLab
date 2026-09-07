@@ -302,4 +302,4 @@ Redis의 수량만 3개 줄인 테스트에서는 DB 100개, Redis 97개의 차�
 - Kafka와 트랜잭션 아웃박스는 동시성 제어가 아니라, 재고 할당 이후의 작업을 분리하고 이벤트 유실을 막기 위해 사용했습니다.
 - 외부 시스템을 추가하면 정상 처리뿐 아니라 중복 요청, 재시도, 장애 후 복구, 저장소 간 불일치도 함께 고려해야 합니다.
 
-상세한 실행 결과와 각 회차의 측정값은 [`experiment/v5-resilience-idempotency` 브랜치의 실험 기록](https://github.com/jucadrive/HomeLab/blob/experiment/v5-resilience-idempotency/wms-lite-performance-lab-handoff.md)에서 확인할 수 있습니다.
+상세한 실행 결과와 각 회차의 측정값은 [`experiment/v5-resilience-idempotency` 브랜치의 실험 기록](https://github.com/jucadrive/HomeLab/blob/experiment/v5-resilience-idempotency/inventory-allocation-experiment-report.md)에서 확인할 수 있습니다.
